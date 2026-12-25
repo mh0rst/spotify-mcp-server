@@ -23,6 +23,8 @@ FROM node:26-alpine
 # Run as an unprivileged user; the server needs no filesystem or host access
 # beyond its own working directory in OAuth mode.
 RUN addgroup -g 1001 mcp && adduser -u 1001 -G mcp -s /bin/sh -D mcp
+# A new volume mounted here inherits these permissions for single-account mode.
+RUN mkdir -m 700 /data && chown mcp:mcp /data
 WORKDIR /app
 ENV NODE_ENV=production
 

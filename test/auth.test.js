@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import test from 'node:test';
-import { createSpotifyApi, spotifyFetch } from '../build/utils.js';
+import {
+  authorizeSpotify,
+  createSpotifyApi,
+  parseSpotifyConfig,
+  spotifyFetch,
+} from '../build/utils.js';
 import { configPath, mockConfig, mockHttp } from './helpers.js';
 
 const refreshRequest = {
@@ -10,6 +17,79 @@ const refreshRequest = {
   authorization: `Basic ${Buffer.from('test-client:test-secret').toString('base64')}`,
   form: { grant_type: 'refresh_token', refresh_token: 'test-refresh' },
 };
+
+for (const redirectUri of [
+  'http://127.0.0.1:8888/callback',
+  'https://example.com:8443/spotify-mcp/callback',
+]) {
+  test(`headless login preserves ${redirectUri} through code exchange`, async (t) => {
+    const saved = mockConfig(t);
+    const config = {
+      clientId: 'test-client',
+      clientSecret: 'test-secret',
+      redirectUri,
+    };
+    const browser = globalThis.fetch;
+    mockHttp(t, [
+      {
+        ...refreshRequest,
+        form: {
+          grant_type: 'authorization_code',
+          code: 'test-code',
+          redirect_uri: redirectUri,
+        },
+        response: {
+          access_token: 'login-access',
+          refresh_token: 'login-refresh',
+          expires_in: 3600,
+        },
+      },
+    ]);
+    const log = t.mock.method(console, 'log', () => {});
+    const create = t.mock.method(http, 'createServer');
+    const login = authorizeSpotify(config, { host: '127.0.0.1', port: 0 });
+    const server = create.mock.calls[0].result;
+    t.after(() => server.close());
+    await once(server, 'listening');
+    const output = log.mock.calls.map((call) => call.arguments[0]);
+    const url = new URL(output.find((line) => line.startsWith('https://')));
+    assert.equal(url.searchParams.get('redirect_uri'), redirectUri);
+    assert.ok(!url.href.includes(config.clientSecret));
+    const state = url.searchParams.get('state');
+    assert.ok(state);
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const callback = base + new URL(redirectUri).pathname;
+    assert.equal((await browser(`${base}/mcp`)).status, 404);
+    for (const query of ['code=random&state=wrong', 'error=access_denied']) {
+      assert.equal((await browser(`${callback}?${query}`)).status, 400);
+    }
+    assert.equal(saved().accessToken, 'test-access');
+    const [response] = await Promise.all([
+      browser(`${callback}?code=test-code&state=${state}`),
+      login,
+    ]);
+    assert.equal(response.status, 200);
+    assert.equal(saved().accessToken, 'login-access');
+    assert.equal(saved().refreshToken, 'login-refresh');
+    assert.equal(saved().redirectUri, redirectUri);
+  });
+}
+
+test('headless login rejects non-loopback HTTP callbacks', async () => {
+  await assert.rejects(
+    authorizeSpotify(
+      { redirectUri: 'http://example.com/callback' },
+      { host: '127.0.0.1', port: 0 },
+    ),
+    /HTTPS/,
+  );
+});
+
+test('malformed login input does not expose credentials in errors', () => {
+  assert.throws(() => parseSpotifyConfig('test-secret'), {
+    message: 'Failed to parse Spotify configuration. Check the JSON.',
+  });
+});
 
 for (const mode of ['sdk', 'direct']) {
   test(`${mode} refreshes expired tokens, persists rotation, and uses the new token`, async (t) => {

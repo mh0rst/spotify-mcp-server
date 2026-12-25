@@ -9,7 +9,9 @@ import open from 'open';
 import { getSpotifyRequestToken } from './request-context.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_FILE = path.join(__dirname, '../spotify-config.json');
+const CONFIG_FILE =
+  process.env.SPOTIFY_CONFIG_PATH ||
+  path.join(__dirname, '../spotify-config.json');
 
 /**
  * The full scope set the tool surface actually needs. Used by the local
@@ -69,21 +71,23 @@ export function loadSpotifyConfig(): SpotifyConfig {
     );
   }
 
+  return parseSpotifyConfig(fs.readFileSync(CONFIG_FILE, 'utf8'));
+}
+
+export function parseSpotifyConfig(input: string): SpotifyConfig {
+  let config: SpotifyConfig;
   try {
-    const config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-    if (!(config.clientId && config.clientSecret && config.redirectUri)) {
-      throw new Error(
-        'Spotify configuration must include clientId, clientSecret, and redirectUri.',
-      );
-    }
-    return config;
-  } catch (error) {
+    config = JSON.parse(input);
+  } catch {
+    // JSON.parse errors can include the client secret or tokens.
+    throw new Error('Failed to parse Spotify configuration. Check the JSON.');
+  }
+  if (!(config?.clientId && config.clientSecret && config.redirectUri)) {
     throw new Error(
-      `Failed to parse Spotify configuration: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
+      'Spotify configuration must include clientId, clientSecret, and redirectUri.',
     );
   }
+  return config;
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -467,25 +471,25 @@ async function refreshAccessToken(
   };
 }
 
-export async function authorizeSpotify(): Promise<void> {
-  const config = loadSpotifyConfig();
-
-  const redirectUri = new URL(config.redirectUri);
-  if (
-    redirectUri.hostname !== 'localhost' &&
-    redirectUri.hostname !== '127.0.0.1'
-  ) {
-    console.error(
-      'Error: Redirect URI must use localhost for automatic token exchange',
+export async function authorizeSpotify(
+  config = loadSpotifyConfig(),
+  headlessListener?: { host: string; port: number },
+): Promise<void> {
+  const redirectUri = URL.parse(config.redirectUri);
+  const loopback =
+    redirectUri?.protocol === 'http:' &&
+    ['127.0.0.1', 'localhost'].includes(redirectUri.hostname);
+  const proxied = headlessListener && redirectUri?.protocol === 'https:';
+  if (!(loopback || proxied)) {
+    throw new Error(
+      'Use http://127.0.0.1:8888/callback or an HTTPS callback behind a TLS proxy in Docker.',
     );
-    console.error(
-      'Please update your spotify-config.json with a localhost redirect URI',
-    );
-    console.error('Example: http://127.0.0.1:8888/callback');
-    process.exit(1);
   }
 
-  const port = redirectUri.port || '80';
+  // The externally registered redirect URI is also sent to the token endpoint.
+  // Docker port forwarding / TLS termination only change where we listen.
+  const host = headlessListener?.host ?? '127.0.0.1';
+  const port = headlessListener?.port ?? Number(redirectUri.port || 80);
   const callbackPath = redirectUri.pathname || '/callback';
 
   const state = generateRandomString(16);
@@ -502,48 +506,37 @@ export async function authorizeSpotify(): Promise<void> {
   const authorizationUrl = `https://accounts.spotify.com/authorize?${authParams.toString()}`;
 
   const authPromise = new Promise<void>((resolve, reject) => {
-    // Create HTTP server to handle the callback
+    let exchanging = false;
     const server = http.createServer(async (req, res) => {
-      if (!req.url) {
-        return res.end('No URL provided');
-      }
+      const reqUrl = URL.parse(req.url ?? '', 'http://localhost');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
 
-      const reqUrl = new URL(req.url, `http://localhost:${port}`);
-
-      if (reqUrl.pathname === callbackPath) {
+      if (req.method === 'GET' && reqUrl?.pathname === callbackPath) {
         const code = reqUrl.searchParams.get('code');
         const returnedState = reqUrl.searchParams.get('state');
         const error = reqUrl.searchParams.get('error');
 
-        res.writeHead(200, { 'Content-Type': 'text/html' });
+        // A stray request (including an error without our state) must not
+        // terminate a pending login or race a legitimate code exchange.
+        if (returnedState !== state || !(code || error)) {
+          res.writeHead(400).end('Invalid authorization callback.');
+          return;
+        }
+        if (exchanging) {
+          res.writeHead(409).end();
+          return;
+        }
+        exchanging = true;
+        res.setHeader('Content-Type', 'text/html');
 
-        if (error) {
-          console.error(`Authorization error: ${error}`);
+        if (error || !code) {
+          res.statusCode = 400;
           res.end(
             '<html><body><h1>Authentication Failed</h1><p>Please close this window and try again.</p></body></html>',
           );
           server.close();
           reject(new Error(`Authorization failed: ${error}`));
-          return;
-        }
-
-        if (returnedState !== state) {
-          console.error('State mismatch error');
-          res.end(
-            '<html><body><h1>Authentication Failed</h1><p>State verification failed. Please close this window and try again.</p></body></html>',
-          );
-          server.close();
-          reject(new Error('State mismatch'));
-          return;
-        }
-
-        if (!code) {
-          console.error('No authorization code received');
-          res.end(
-            '<html><body><h1>Authentication Failed</h1><p>No authorization code received. Please close this window and try again.</p></body></html>',
-          );
-          server.close();
-          reject(new Error('No authorization code received'));
           return;
         }
 
@@ -566,6 +559,7 @@ export async function authorizeSpotify(): Promise<void> {
           resolve();
         } catch (error) {
           console.error('Token exchange error:', error);
+          res.statusCode = 500;
           res.end(
             '<html><body><h1>Authentication Failed</h1><p>Failed to exchange authorization code for tokens. Please close this window and try again.</p></body></html>',
           );
@@ -578,10 +572,23 @@ export async function authorizeSpotify(): Promise<void> {
       }
     });
 
-    server.listen(Number.parseInt(port, 10), '127.0.0.1', () => {
+    server.listen(port, host, () => {
       console.log(
         `Listening for Spotify authentication callback on port ${port}`,
       );
+      if (headlessListener) {
+        const timeout = setTimeout(
+          () => {
+            server.close();
+            reject(new Error('Login timed out. Run the login command again.'));
+          },
+          10 * 60 * 1000,
+        );
+        server.once('close', () => clearTimeout(timeout));
+        console.log('Open this URL in your browser within 10 minutes:');
+        console.log(authorizationUrl);
+        return;
+      }
       console.log('Opening browser for authorization...');
       console.log('');
       console.log('If no browser opens, visit this URL manually:');

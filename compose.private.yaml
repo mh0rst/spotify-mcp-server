@@ -1,0 +1,54 @@
+# Single Spotify account, shared with one trusted agent on the same Docker host.
+name: spotify-private
+
+x-spotify: &spotify
+  build: .
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  environment:
+    # Override the image's client-supplied Spotify Bearer token mode.
+    MCP_AUTH: ""
+    SPOTIFY_CONFIG_PATH: /data/spotify-config.json
+  volumes:
+    - spotify-data:/data
+
+services:
+  spotify-mcp:
+    <<: *spotify
+    restart: unless-stopped
+    # Never publish port 3000. Network membership grants access to the account.
+    networks: [spotify-agent]
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - --input-type=module
+        - -e
+        - |
+          import { connect } from 'node:net';
+          import { loadSpotifyConfig } from './build/utils.js';
+          const config = loadSpotifyConfig();
+          if (!config.accessToken || !config.refreshToken) process.exit(1);
+          connect(3000, '127.0.0.1').end();
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Only run during sign-in. Uses the project's default network, separate
+  # from the agent. Only the callback listener runs in this container.
+  login:
+    <<: *spotify
+    profiles: [login]
+    command: ["node", "build/auth.js", "--docker"]
+    ports:
+      - "127.0.0.1:8888:8888"
+
+volumes:
+  spotify-data:
+
+networks:
+  spotify-agent:
+    external: true

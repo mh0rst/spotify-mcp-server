@@ -17,6 +17,7 @@ Built by Marcel Marais · [Differentiated](https://differentiated.io) · [Linked
   - [Play / Create Operations](#play--create-operations)
   - [Playlist Operations](#playlist-operations)
 - [Setup](#setup)
+  - [Private Docker server for one AI agent](docs/private-docker.md)
   - [Prerequisites](#prerequisites)
   - [Installation](#installation)
   - [Creating a Spotify Developer Application](#creating-a-spotify-developer-application)
@@ -389,6 +390,11 @@ Built by Marcel Marais · [Differentiated](https://differentiated.io) · [Linked
 
 ## Setup
 
+**Running an AI agent in another container on the same host?** Follow the
+[private Docker Compose guide](docs/private-docker.md). It uses one Spotify
+account, stores refreshed tokens in a volume, and keeps `/mcp` off the host's
+public interfaces. You only need Docker and Compose on the server.
+
 ### Prerequisites
 
 - Latest Node.js Current release (currently v26.8.1; older release lines are unsupported)
@@ -459,7 +465,7 @@ npm run auth
 {
   "clientId": "your-client-id",
   "clientSecret": "your-client-secret",
-  "redirectUri": "http://localhost:8888/callback",
+  "redirectUri": "http://127.0.0.1:8888/callback",
   "accessToken": "BQAi9Pn...kKQ",
   "refreshToken": "AQDQcj...7w",
   "expiresAt": 1677889354671
@@ -582,13 +588,16 @@ Example MCPHub configuration:
 
 ### Docker (recommended for MCPHub)
 
+This is the default deployment for clients that manage Spotify OAuth themselves.
+For server-managed login, follow the [private Docker guide](docs/private-docker.md).
+
 The repository ships a `Dockerfile` (multi-stage, `node:26-alpine`, unprivileged
 user) and a `docker-compose.yml` that run the server in **OAuth-protected
 Streamable HTTP mode** on an internal Docker network. No host port is published,
 so the server is not exposed on the host's external interfaces — only your
 MCPHub container (on the same Docker network) can reach it at
-`http://spotify-mcp:3000/mcp`. Only the MCPHub dashboard/callback URL needs to
-be publicly reachable, because Spotify's `redirect_uri` points at MCPHub.
+`http://spotify-mcp:3000/mcp`. Your browser needs to reach the MCPHub
+callback URL, because Spotify's `redirect_uri` points at MCPHub.
 
 The image needs **no client secret, no refresh token and no `spotify-config.json`**.
 

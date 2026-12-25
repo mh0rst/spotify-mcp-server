@@ -5,9 +5,9 @@ import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { createServer } from '../build/server.js';
 
-export const configPath = fileURLToPath(
-  new URL('../spotify-config.json', import.meta.url),
-);
+export const configPath =
+  process.env.SPOTIFY_CONFIG_PATH ||
+  fileURLToPath(new URL('../spotify-config.json', import.meta.url));
 
 export function mockConfig(t, overrides = {}) {
   let config = {
